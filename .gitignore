@@ -3,3 +3,9 @@ node_modules/
 *.log
 .tmptest/
 .DS_Store
+
+# Cloudflare
+dist/
+src/generated/
+.wrangler/
+.dev.vars*

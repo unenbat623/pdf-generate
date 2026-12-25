@@ -3,25 +3,33 @@
   "version": "1.0.0",
   "description": "Word/Excel/PowerPoint/PDF/ODF/RTF/CSV зэрэг ямар ч баримтыг уншиж, засаж, Япон/Англи руу орчуулж, PDF/Word болгодог веб",
   "type": "module",
-  "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js",
-    "check": "node --check server.js && for f in lib/*.js public/app.js; do node --check $f || exit 1; done"
+    "dev": "npm run build && wrangler dev --local",
+    "check": "for f in src/*.js client/*.js lib/*.js public/app.js build.mjs; do node --check $f || exit 1; done",
+    "build": "node build.mjs",
+    "deploy": "npm run build && wrangler deploy",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@napi-rs/canvas": "^0.1.100",
-    "docx-preview": "^0.3.7",
-    "dotenv": "^16.4.5",
-    "express": "^4.19.2",
+    "@cloudflare/puppeteer": "^3.0.0",
+    "@fontsource-variable/noto-sans": "^5.3.1",
+    "@fontsource/carlito": "^5.3.1",
+    "buffer": "^6.0.3",
+    "dompurify": "^3.5.2",
+    "events": "^3.3.0",
     "html-to-docx": "^1.8.0",
     "jszip": "^3.10.1",
     "mammoth": "^1.8.0",
-    "multer": "^2.2.0",
     "node-html-parser": "^6.1.13",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^4.7.76",
-    "puppeteer": "^23.10.4",
+    "stream-browserify": "^3.0.0",
+    "util": "^0.12.5",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "private": true,
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "wrangler": "^4.177.0"
   }
 }

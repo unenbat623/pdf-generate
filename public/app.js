@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+const { cleanHtml, translateHtml, readFile, readDocx, makeDocx, pdfToImages } = window.DocTools;
 const editors = {
   src: $('editorSrc'),
   ja: $('editorJa'),
@@ -54,15 +55,71 @@ function setStatus(msg, kind = '') {
   if (msg) statusTimer = setTimeout(() => (el.textContent = ''), 5000);
 }
 
-// ---------- Provider badge ----------
-fetch('/api/config')
+// ---------- Тохиргоо ба хандалтын код ----------
+let config = { provider: null, aiDesign: null, ocr: false, access: 'closed' };
+const configReady = fetch('/api/config')
   .then((r) => r.json())
   .then((c) => {
-    const label = { claude: 'Claude', deepl: 'DeepL', google: 'Google', demo: 'DEMO горим' }[c.provider] || c.provider;
-    $('provider').textContent = '🌐 ' + label;
-    if (c.aiDesign) $('aiDesign').hidden = false; // AI дизайн идэвхтэй бол товч харуулна
+    config = c;
+    const label = { claude: 'Claude', deepl: 'DeepL', google: 'Google', demo: 'DEMO горим' }[c.provider];
+    $('provider').textContent = label ? '🌐 ' + label : '🌐 Орчуулга тохируулаагүй';
+    $('aiDesign').hidden = !c.aiDesign;
   })
   .catch(() => ($('provider').textContent = '🌐 ?'));
+
+/** Код асууж, зөв оруулбал true. Хаавал false. */
+function askAccessCode() {
+  const modal = $('codeModal');
+  const input = $('codeInput');
+  const error = $('codeError');
+  error.textContent = '';
+  input.value = '';
+  $('overlay').hidden = true;
+  modal.hidden = false;
+  input.focus();
+  return new Promise((resolve) => {
+    const close = (ok) => {
+      modal.hidden = true;
+      modal.onclick = $('codeForm').onsubmit = $('codeClose').onclick = null;
+      resolve(ok);
+    };
+    $('codeClose').onclick = () => close(false);
+    modal.onclick = (e) => {
+      if (e.target === modal) close(false); // `false` буцаавал товчны submit цуцлагдана
+    };
+    $('codeForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await fetchTimeout('/api/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: input.value }),
+        });
+        if (res.ok) return close(true);
+        error.textContent = (await res.json()).error;
+      } catch {
+        error.textContent = 'Сервертэй холбогдож чадсангүй.';
+      }
+      input.select();
+    };
+  });
+}
+
+/** Серверийн зам дуудна. Код шаардвал асуугаад нэг удаа давтана. Алдааг нь Error болгоно. */
+async function api(url, { body, type = 'application/json' }, ms, busyText) {
+  const send = () => fetchTimeout(url, { method: 'POST', headers: { 'content-type': type }, body }, ms);
+  let res = await send();
+  if (res.status === 401) {
+    if (!(await askAccessCode())) throw new Error('Хандалтын код оруулаагүй тул зогслоо.');
+    busy(true, busyText, ms);
+    res = await send();
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Серверийн алдаа (${res.status}).`);
+  }
+  return res;
+}
 
 // ---------- AI-аар дизайн сэргээх ----------
 $('aiDesign').addEventListener('click', async () => {
@@ -73,16 +130,12 @@ $('aiDesign').addEventListener('click', async () => {
     return;
   }
   if (!confirm('Эх хувийн текстийг AI-аар дизайнтай болгох уу? Одоогийн агуулга солигдоно.')) return;
-  busy(true, '🤖 AI дизайн сэргээж байна… (30 сек хүртэл)', 130000);
+  const busyText = '🤖 AI дизайн сэргээж байна… (30 сек хүртэл)';
+  busy(true, busyText, 130000);
   try {
-    const res = await fetchTimeout('/api/reconstruct', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }),
-    }, 120000);
+    const res = await api('/api/reconstruct', { body: JSON.stringify({ text }) }, 120000, busyText);
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'AI дизайн алдаа');
-    editors.src.innerHTML = data.html;
+    editors.src.innerHTML = cleanHtml(data.html);
     editors.ja.innerHTML = '';
     editors.en.innerHTML = '';
     saveDraft();
@@ -103,50 +156,40 @@ Object.values(editors).forEach((ed) => {
   ed.addEventListener('focus', () => clearPlaceholder(ed));
 });
 
-// Word-ийг браузерт эх хэвээр (хүснэгт/зураг/формат) рэндэрлэх — docx-preview
-async function importDocxClient(file) {
-  const buf = await file.arrayBuffer();
-  const tmp = document.createElement('div');
-  await window.docx.renderAsync(buf, tmp, tmp, {
-    inWrapper: false,
-    ignoreWidth: false,
-    ignoreHeight: true,
-    breakPages: false,
-    renderHeaders: true,
-    renderFooters: true,
-    // Зургийг blob: биш base64 болгоно — эс тэгвэл draft сэргээх,
-    // орчуулах, PDF/Word татахад зургууд алга болдог
-    useBase64URL: true,
-  });
-  editors.src.innerHTML = tmp.innerHTML;
+// ---------- Файл оруулах ----------
+// Файлыг энэ хөтөч дээр уншина — сервер рүү илгээхгүй. Ганц үл хамаарах зүйл: зураг
+// дээрх текстийг уншуулах (OCR) үйлчилгээ тохируулсан бол зураг/скан PDF-ийг илгээнэ.
+async function readScan(file, result) {
+  await configReady;
+  const type = file.type;
+  if (!config.ocr || !(result.scanned || /^image\/(png|jpeg|gif|webp)$/.test(type))) return result;
+  const text = 'Зураг дээрх текстийг AI уншиж байна…';
+  try {
+    busy(true, text, 180000);
+    const res = await api('/api/ocr', { body: file, type }, 180000, text);
+    const { html } = await res.json();
+    return {
+      html: result.scanned ? html : `${html}<hr/>${result.html}`,
+      warnings: ['Текстийг AI уншиж сэргээлээ. Үг үсгийг эх файлтай тулгаж шалгаарай.'],
+    };
+  } catch (err) {
+    return { ...result, warnings: [...(result.warnings || []), `Зураг дээрх текстийг уншиж чадсангүй: ${err.message}`] };
+  }
 }
 
-// ---------- Файл оруулах ----------
 async function importFile(file) {
-  const isDocx = /\.docx$/i.test(file.name);
   busy(true, `"${file.name}" уншиж байна…`, 180000);
   try {
-    if (isDocx && window.docx) {
-      // Word: браузерт эх хэвээр нь (хүснэгт, зураг, формат хадгална)
-      await importDocxClient(file);
-      showWarnings([]);
-      saveDraft();
-      setStatus(`"${file.name}" эх хэвээрээ ороллоо.`, 'ok');
-      return;
-    }
-    // Бусад бүх төрөл: серверт задлан уншина
-    const fd = new FormData();
-    fd.append('file', file);
-    const res = await fetchTimeout('/api/import', { method: 'POST', body: fd }, 180000);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Import алдаа');
-    editors.src.innerHTML = sanitizeImported(data.html || '<p></p>');
+    let result = await (/\.docx$/i.test(file.name) ? readDocx(file) : readFile(file));
+    result = await readScan(file, result);
+    editors.src.innerHTML = withFontFallback(cleanHtml(result.html || '<p></p>'));
     editors.ja.innerHTML = '';
     editors.en.innerHTML = '';
-    showWarnings(data.warnings);
+    showWarnings(result.warnings);
     saveDraft();
-    setStatus(`"${data.name}" ороллоо.`, 'ok');
+    setStatus(`"${file.name}" ороллоо.`, 'ok');
   } catch (err) {
+    console.error(err);
     setStatus(err.name === 'AbortError' ? 'Файл уншихад хугацаа хэтэрлээ.' : err.message, 'err');
   } finally {
     busy(false);
@@ -161,7 +204,7 @@ $('fileInput').addEventListener('change', async (e) => {
 
 // Импортын HTML-ийн фонтыг ХАДГАЛЖ (fidelity), ард нь fallback нэмнэ (ү/ө □ болохоос сэргийлнэ)
 const FONT_FALLBACK = `"Carlito", "Liberation Sans", "Noto Sans", "Noto Sans CJK JP", "Hiragino Sans", Arial, sans-serif`;
-function sanitizeImported(html) {
+function withFontFallback(html) {
   const tmp = document.createElement('div');
   tmp.innerHTML = html;
   tmp.querySelectorAll('[style]').forEach((el) => {
@@ -241,16 +284,20 @@ async function translate(target) {
     setStatus('Эх хувь хоосон байна.', 'err');
     return false;
   }
-  busy(true, (target === 'ja' ? '日本語' : 'English') + ' руу орчуулж байна… (том баримт удаж болно)', 300000);
+  await configReady;
+  if (!config.provider) {
+    setStatus('Орчуулга тохируулаагүй байна. Орчуулгыг энэ хэсэгт гараар бичиж болно.', 'err');
+    return false;
+  }
+  const busyText = (target === 'ja' ? '日本語' : 'English') + ' руу орчуулж байна… (том баримт удаж болно)';
+  busy(true, busyText, 300000);
   try {
-    const res = await fetchTimeout('/api/translate', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ html, target }),
-    }, 300000);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Орчуулгын алдаа');
-    editors[target].innerHTML = data.html;
+    const data = await translateHtml(html, async (texts) =>
+      (await api('/api/translate', { body: JSON.stringify({ texts, target }) }, 300000, busyText)).json()
+    );
+    const note = config.provider === 'demo' ? '<div class="demo-note">DEMO горим — энэ бол жинхэнэ орчуулга биш.</div>' : '';
+    editors[target].innerHTML = note + data.html;
+    showWarnings(data.warnings);
     saveDraft();
     setStatus('Орчуулга бэлэн.', 'ok');
     return true;
@@ -354,14 +401,7 @@ $('exportDocx').addEventListener('click', async () => {
   const html = editors[lang].innerHTML;
   busy(true, 'Word бэлдэж байна…', 120000);
   try {
-    const res = await fetchTimeout('/api/export/docx', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ html, title: 'Баримт', lang }),
-    }, 60000);
-    if (!res.ok) throw new Error((await res.json()).error || 'Export алдаа');
-    const blob = await res.blob();
-    downloadBlob(blob, `document-${lang}.docx`);
+    downloadBlob(await makeDocx(html, 'Баримт'), `document-${lang}.docx`);
     setStatus('Word татагдлаа.', 'ok');
   } catch (err) {
     setStatus(err.message, 'err');
@@ -370,7 +410,6 @@ $('exportDocx').addEventListener('click', async () => {
   }
 });
 
-// ---------- Export: PDF (LaTeX / албан бичгийн стандарт) ----------
 // ---------- PDF/зурагны форматын тохиргоо ----------
 const FMT_KEY = 'pdfFormat';
 const fmtDefaults = { format: 'A4', orientation: 'auto', margin: 'normal', scale: 100 };
@@ -420,26 +459,23 @@ fmtModal.addEventListener('click', (e) => {
   if (e.target === fmtModal) fmtClose();
 });
 
+/** Идэвхтэй хэлний баримтыг PDF болгуулна. Хоосон бол null. */
+async function fetchPdf(lang, busyText) {
+  const html = editors[lang].innerHTML;
+  if (isEmptyEditor(editors[lang]) && !editors[lang].querySelector('img')) {
+    setStatus('Татах агуулга хоосон байна.', 'err');
+    return null;
+  }
+  busy(true, busyText, 120000);
+  const res = await api('/api/export/pdf', { body: JSON.stringify({ html, lang, ...pdfFormatBody() }) }, 120000, busyText);
+  return res.blob();
+}
+
 $('exportPdf').addEventListener('click', async () => {
   const lang = $('exportLang').value;
-  const html = editors[lang].innerHTML;
-  if (!html || !html.replace(/<[^>]+>/g, '').trim()) {
-    setStatus('Татах агуулга хоосон байна.', 'err');
-    return;
-  }
-  busy(true, 'PDF үүсгэж байна… (зурагтай том баримт удаж болно)', 240000);
   try {
-    const res = await fetchTimeout(
-      '/api/export/pdf',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ html, lang, ...pdfFormatBody() }),
-      },
-      240000
-    );
-    if (!res.ok) throw new Error((await res.json()).error || 'PDF алдаа');
-    const blob = await res.blob();
+    const blob = await fetchPdf(lang, 'PDF үүсгэж байна… (зурагтай том баримт удаж болно)');
+    if (!blob) return;
     downloadBlob(blob, `document-${lang}.pdf`);
     setStatus('PDF татагдлаа.', 'ok');
   } catch (err) {
@@ -450,29 +486,22 @@ $('exportPdf').addEventListener('click', async () => {
 });
 
 // ---------- Export: Зураг (PNG / олон хуудас бол ZIP) ----------
+// PDF-ийг сервер үүсгэж, хуудас бүрийг зураг болгохыг энэ хөтөч хийнэ.
 $('exportImg').addEventListener('click', async () => {
   const lang = $('exportLang').value;
-  const html = editors[lang].innerHTML;
-  if (!html || !html.replace(/<[^>]+>/g, '').trim()) {
-    setStatus('Татах агуулга хоосон байна.', 'err');
-    return;
-  }
-  busy(true, 'Зураг үүсгэж байна… (олон хуудастай бол удаж болно)', 240000);
   try {
-    const res = await fetchTimeout(
-      '/api/export/image',
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ html, lang, ...pdfFormatBody() }),
-      },
-      240000
-    );
-    if (!res.ok) throw new Error((await res.json()).error || 'Зургийн алдаа');
-    const isZip = (res.headers.get('content-type') || '').includes('zip');
-    const blob = await res.blob();
-    downloadBlob(blob, isZip ? `document-images-${lang}.zip` : `document-${lang}.png`);
-    setStatus(isZip ? 'Хуудас бүрийн зургууд ZIP-ээр татагдлаа.' : 'Зураг татагдлаа.', 'ok');
+    const pdf = await fetchPdf(lang, 'Зураг үүсгэж байна… (олон хуудастай бол удаж болно)');
+    if (!pdf) return;
+    const images = await pdfToImages(pdf);
+    if (images.length === 1) {
+      downloadBlob(images[0], `document-${lang}.png`);
+      setStatus('Зураг татагдлаа.', 'ok');
+      return;
+    }
+    const zip = new window.JSZip();
+    images.forEach((img, i) => zip.file(`page-${String(i + 1).padStart(2, '0')}.png`, img));
+    downloadBlob(await zip.generateAsync({ type: 'blob', compression: 'STORE' }), `document-images-${lang}.zip`);
+    setStatus('Хуудас бүрийн зургууд ZIP-ээр татагдлаа.', 'ok');
   } catch (err) {
     setStatus(err.name === 'AbortError' ? 'Зураг үүсгэх хугацаа хэтэрлээ.' : err.message, 'err');
   } finally {
@@ -516,9 +545,9 @@ function restoreDraft() {
     if (!raw) return;
     const d = JSON.parse(raw);
     if (d.src && d.src.replace(/<[^>]+>/g, '').trim()) {
-      editors.src.innerHTML = d.src;
-      editors.ja.innerHTML = d.ja || '';
-      editors.en.innerHTML = d.en || '';
+      editors.src.innerHTML = cleanHtml(d.src);
+      editors.ja.innerHTML = cleanHtml(d.ja || '');
+      editors.en.innerHTML = cleanHtml(d.en || '');
       const when = new Date(d.t).toLocaleString();
       setStatus(`Өмнөх draft сэргээгдлээ (${when}).`, 'ok');
     }
@@ -537,5 +566,5 @@ function downloadBlob(blob, filename) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

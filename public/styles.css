@@ -112,6 +112,8 @@ body {
   outline: none;
   font-family: "Noto Sans", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans", "Yu Gothic", sans-serif;
 }
+/* Баримтын position:fixed элемент апп-ын товчнууд дээр гарахаас сэргийлнэ */
+.editor { contain: layout paint; }
 .editor:focus { background: #fffef9; }
 .editor img { max-width: 100%; height: auto; border-radius: 4px; }
 .editor table { border-collapse: collapse; width: 100%; margin: 8px 0; }
@@ -195,7 +197,7 @@ body {
 .fmt-box { width: min(440px, 96vw); }
 .fmt-grid { display: flex; flex-direction: column; gap: 14px; }
 .fmt-row { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; }
-.fmt-row select, .fmt-row input[type="range"] {
+.fmt-row select, .fmt-row input {
   font: inherit; font-weight: 400; padding: 7px 10px; border: 1px solid var(--line);
   border-radius: 8px; background: #fff;
 }
@@ -203,6 +205,17 @@ body {
 .fmt-actions { display: flex; justify-content: space-between; margin-top: 18px; }
 
 /* Print — PDF гаргац */
+@media (max-width: 720px) {
+  .topbar, .toolbar, .bottombar { padding: 8px 10px; }
+  .brand small, .lt-spacer, .export-label { display: none; }
+  .topbar, .bottombar, .export-group, .lang-tabs, .top-actions { flex-wrap: wrap; gap: 6px; }
+  .toolbar { gap: 6px; }
+  .tb-group { flex-wrap: wrap; }
+  .lang-tab { padding: 8px 10px; white-space: nowrap; }
+  .btn { white-space: nowrap; }
+  .single { padding: 8px; }
+  .editor { padding: 14px; }
+}
 @media print {
   body { background: #fff; }
   .topbar, .toolbar, .bottombar, .warnings, .overlay, .col-head { display: none !important; }
